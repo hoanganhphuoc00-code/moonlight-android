@@ -24,6 +24,14 @@ public class PanZoomHandler {
     private float childX, childY = 0;
     private float parentWidth, parentHeight = 0;
     private float childWidth, childHeight = 0;
+    private float imeInsetBottom = 0f;
+
+    public void setImeInsetBottom(float imeInsetBottom) {
+        this.imeInsetBottom = Math.max(0f, imeInsetBottom);
+        if (parent != null && streamView.getHeight() > 0) {
+            constrainToBounds();
+        }
+    }
 
     public PanZoomHandler(Context context, Game game, View streamView, View parent, PreferenceConfiguration prefConfig) {
         this.game = game;
@@ -61,15 +69,16 @@ public class PanZoomHandler {
             childX = Math.max(boundaryX, Math.min(childX, 0));
         }
 
-        if (parentHeight >= childHeight) {
+        float visibleHeight = Math.max(1f, parentHeight - imeInsetBottom);
+        if (parentHeight >= childHeight && imeInsetBottom == 0f) {
             if (isTopMode) {
                 childY = 0;
             } else {
                 childY = (parentHeight - childHeight) / 2;
             }
         } else {
-            float boundaryY = parentHeight - childHeight;
-            childY = Math.max(boundaryY, Math.min(childY, 0));
+            float boundaryY = visibleHeight - childHeight;
+            childY = Math.max(Math.min(boundaryY, 0f), Math.min(childY, 0f));
         }
 
         streamView.setX(childX);

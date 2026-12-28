@@ -99,6 +99,7 @@ import android.view.View.OnSystemUiVisibilityChangeListener;
 import android.view.View.OnTouchListener;
 import android.view.ViewOutlineProvider;
 import android.view.ViewParent;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
@@ -109,6 +110,8 @@ import android.widget.ImageButton;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.NotificationManagerCompat;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.preference.PreferenceManager;
 
 import android.os.Looper;
@@ -149,6 +152,12 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private final TouchContext[] touchContextMap = new TouchContext[2];
     private final TouchContext[] trackpadContextMap = new TouchContext[2];
     private PanZoomHandler panZoomHandler;
+    private int currentImeHeight = 0;
+    private float lastSingleTapContentY = -1f;
+    private float pendingSingleTapContentY = -1f;
+    private int singleTapMaxPointers = 0;
+    private boolean hasLastSingleTap = false;
+    private ViewTreeObserver.OnGlobalLayoutListener imeGlobalLayoutListener;
     private long threeFingerDownTime = 0;
     private long fourFingerDownTime = 0;
     private long fiveFingerDownTime = 0;
@@ -485,6 +494,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 streamContainer,
                 prefConfig
         );
+
+        setupImeViewportAutoShift();
 
         // Restore previous zoom & pan if enabled and saved
         if (prefConfig.rememberZoomPan) {
@@ -1730,6 +1741,11 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                     .putFloat("number_pan_offset_x", panZoomHandler.getChildX())
                     .putFloat("number_pan_offset_y", panZoomHandler.getChildY())
                     .apply();
+        }
+
+        if (imeGlobalLayoutListener != null) {
+            getWindow().getDecorView().getViewTreeObserver().removeOnGlobalLayoutListener(imeGlobalLayoutListener);
+            imeGlobalLayoutListener = null;
         }
 
         if (connectedToUsbDriverService) {
@@ -3422,9 +3438,103 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         return handleMotionEvent(view, event);
     }
 
+    private void setupImeViewportAutoShift() {
+        final View decorView = getWindow().getDecorView();
+        final View contentView = findViewById(android.R.id.content);
+        final View targetView = contentView != null ? contentView : decorView;
+
+        ViewCompat.setOnApplyWindowInsetsListener(targetView, (v, insets) -> {
+            int imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+            if (imeBottom > 0 || Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                updateImeViewportShift(imeBottom);
+            }
+            return ViewCompat.onApplyWindowInsets(v, insets);
+        });
+
+        imeGlobalLayoutListener = () -> {
+            int imeBottom = 0;
+            WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(decorView);
+            if (rootInsets != null) {
+                imeBottom = rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+            }
+            if (imeBottom <= 0) {
+                Rect visibleFrame = new Rect();
+                decorView.getWindowVisibleDisplayFrame(visibleFrame);
+                int rootHeight = decorView.getRootView().getHeight();
+                int heightDiff = rootHeight - visibleFrame.bottom;
+                if (heightDiff > rootHeight * 0.22f) {
+                    imeBottom = heightDiff;
+                }
+            }
+            if (imeBottom != currentImeHeight) {
+                updateImeViewportShift(imeBottom);
+            }
+        };
+        decorView.getViewTreeObserver().addOnGlobalLayoutListener(imeGlobalLayoutListener);
+    }
+
+    private void updateImeViewportShift(int imeHeight) {
+        if (streamContainer == null) {
+            return;
+        }
+        int sanitizedIme = Math.max(0, imeHeight);
+        if (isOnExternalDisplay() || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode())) {
+            sanitizedIme = 0;
+        }
+        currentImeHeight = sanitizedIme;
+        if (panZoomHandler != null) {
+            panZoomHandler.setImeInsetBottom(sanitizedIme);
+        }
+
+        if (sanitizedIme <= 0) {
+            streamContainer.animate().translationY(0f).setDuration(150).start();
+            return;
+        }
+
+        View parentView = (streamContainer.getParent() instanceof View) ? (View) streamContainer.getParent() : null;
+        int parentHeight = (parentView != null && parentView.getHeight() > 0)
+                ? parentView.getHeight()
+                : getWindow().getDecorView().getHeight();
+        if (parentHeight <= 0) {
+            return;
+        }
+
+        float visibleBottom = Math.max(0f, parentHeight - sanitizedIme);
+        float density = getResources().getDisplayMetrics().density;
+        float margin = Math.min(72f * density, visibleBottom * 0.35f);
+
+        float desiredShift;
+        if (hasLastSingleTap) {
+            float tapScreenY = lastSingleTapContentY + streamContainer.getTop();
+            if (tapScreenY > visibleBottom - margin) {
+                desiredShift = tapScreenY - (visibleBottom - margin);
+            } else {
+                desiredShift = 0f;
+            }
+        } else {
+            desiredShift = sanitizedIme;
+        }
+
+        desiredShift = Math.max(0f, Math.min(desiredShift, (float) sanitizedIme));
+        streamContainer.animate().translationY(-desiredShift).setDuration(150).start();
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouch(View view, MotionEvent event) {
+        if (streamContainer != null && !isPanZoomMode) {
+            int actionMasked = event.getActionMasked();
+            if (actionMasked == MotionEvent.ACTION_DOWN && event.getPointerCount() == 1) {
+                singleTapMaxPointers = 1;
+                pendingSingleTapContentY = event.getY(0) - streamContainer.getY();
+            } else if (actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+                singleTapMaxPointers = Math.max(singleTapMaxPointers, event.getPointerCount());
+            } else if (actionMasked == MotionEvent.ACTION_UP && singleTapMaxPointers == 1) {
+                lastSingleTapContentY = pendingSingleTapContentY;
+                hasLastSingleTap = true;
+            }
+        }
+
         if (event.getAction() == MotionEvent.ACTION_DOWN) {
             // Tell the OS not to buffer input events for us
             //
